@@ -46,6 +46,9 @@ class CarInterface(CarInterfaceBase):
 
     if ret.flags & SubaruFlags.LKAS_ANGLE:
       ret.steerControlType = structs.CarParams.SteerControlType.angle
+      # unvalidated upstream, allow on non-release builds only
+      if candidate == CAR.SUBARU_ASCENT_2023:
+        ret.dashcamOnly = is_release
 
     elif candidate == CAR.SUBARU_ASCENT:
       ret.steerActuatorDelay = 0.3  # end-to-end angle controller
