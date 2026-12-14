@@ -37,6 +37,7 @@ FW_VERSIONS = {
   CAR.SUBARU_ASCENT_2023: {
     (Ecu.abs, 0x7b0, None): [
       b'\xa5 #\x03\x00',
+      b'\xa5 #\x03\x01',
       b'\xa5 %\x03\x01',
     ],
     (Ecu.eps, 0x746, None): [
