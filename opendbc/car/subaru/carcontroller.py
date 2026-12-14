@@ -1,10 +1,12 @@
 import numpy as np
 from opendbc.can import CANPacker
-from opendbc.car import Bus, make_tester_present_msg
-from opendbc.car.lateral import apply_driver_steer_torque_limits, common_fault_avoidance
+from opendbc.car import Bus, DT_CTRL, make_tester_present_msg
+from opendbc.car.common.filter_simple import FirstOrderFilter
+from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_steer_angle_limits_vm, common_fault_avoidance
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.subaru import subarucan
-from opendbc.car.subaru.values import DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
+from opendbc.car.subaru.values import CAR, DBC, GLOBAL_ES_ADDR, CanBus, CarControllerParams, SubaruFlags
+from opendbc.car.vehicle_model import VehicleModel
 
 # FIXME: These limits aren't exact. The real limit is more than likely over a larger time period and
 # involves the total steering angle change rather than rate, but these limits work well for now
@@ -12,16 +14,53 @@ MAX_STEER_RATE = 25  # deg/s
 MAX_STEER_RATE_FRAMES = 7  # tx control frames needed before torque can be cut
 
 
+def get_safety_CP():
+  # match safety: Crosstrek 2024+ steer ratio (13.0), the lowest of the angle LKAS cars
+  # Forester 2022 has the same wheelbase and mass as the Crosstrek
+  from opendbc.car.subaru.interface import CarInterface
+  CP = CarInterface.get_non_essential_params(CAR.SUBARU_FORESTER_2022)
+  CP.steerRatio = 13.0
+  return CP
+
+
 class CarController(CarControllerBase):
   def __init__(self, dbc_names, CP):
     super().__init__(dbc_names, CP)
     self.apply_torque_last = 0
+    self.apply_angle_last = 0
+    self.lat_active_last = False
 
     self.cruise_button_prev = 0
     self.steer_rate_counter = 0
 
     self.p = CarControllerParams(CP)
     self.packer = CANPacker(DBC[CP.carFingerprint][Bus.pt])
+
+    if CP.flags & SubaruFlags.LKAS_ANGLE:
+      self.VM = VehicleModel(get_safety_CP())
+      self.angle_filter = FirstOrderFilter(0.0, 0.3, DT_CTRL)
+
+  def update_angle_steering(self, CC, CS):
+    # filter at the control loop rate, including frames without a steering message
+    if CC.latActive:
+      self.angle_filter.update_alpha(float(np.interp(CS.out.vEgo, [5.0, 10.0, 20.0], [0.3, 0.1, 0.0])))
+      self.angle_filter.update(CC.actuators.steeringAngleDeg)
+    else:
+      self.angle_filter.x = CC.actuators.steeringAngleDeg
+
+    if (self.frame % self.p.STEER_STEP) != 0:
+      return []
+
+    # engaging while the driver steers can start beyond the lateral accel limit, panda blocks those frames
+    # and the EPS faults on the missing message. wait for the driver to release the wheel
+    lat_active = CC.latActive and (self.lat_active_last or not CS.out.steeringPressed)
+    self.lat_active_last = lat_active
+
+    apply_angle = apply_steer_angle_limits_vm(self.angle_filter.x, self.apply_angle_last, CS.out.vEgo,
+                                              CS.out.steeringAngleDeg, lat_active, self.p, self.VM)
+
+    self.apply_angle_last = apply_angle
+    return [subarucan.create_steering_control_angle(self.packer, apply_angle, lat_active)]
 
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
@@ -31,7 +70,10 @@ class CarController(CarControllerBase):
     can_sends = []
 
     # *** steering ***
-    if (self.frame % self.p.STEER_STEP) == 0:
+    if self.CP.flags & SubaruFlags.LKAS_ANGLE:
+      can_sends.extend(self.update_angle_steering(CC, CS))
+
+    elif (self.frame % self.p.STEER_STEP) == 0:
       apply_torque = int(round(actuators.torque * self.p.STEER_MAX))
 
       # limits due to driver torque
@@ -137,6 +179,7 @@ class CarController(CarControllerBase):
           can_sends.append(subarucan.create_es_static_2(self.packer))
 
     new_actuators = actuators.as_builder()
+    new_actuators.steeringAngleDeg = self.apply_angle_last
     new_actuators.torque = self.apply_torque_last / self.p.STEER_MAX
     new_actuators.torqueOutputCan = self.apply_torque_last
 
