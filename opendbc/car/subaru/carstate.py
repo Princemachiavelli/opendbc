@@ -53,8 +53,11 @@ class CarState(CarStateBase):
                                                                       cp.vl["Dashlights"]["RIGHT_BLINKER"])
 
     if self.CP.flags & SubaruFlags.HAS_BSM:
-      ret.leftBlindspot = (cp.vl["BSD_RCTA"]["L_ADJACENT"] == 1) or (cp.vl["BSD_RCTA"]["L_APPROACHING"] == 1)
-      ret.rightBlindspot = (cp.vl["BSD_RCTA"]["R_ADJACENT"] == 1) or (cp.vl["BSD_RCTA"]["R_APPROACHING"] == 1)
+      bsd_rcta = cp.vl["BSD_RCTA"]
+      ret.bsmUnavailable = self._bsd_unavailable(cp)
+      if not ret.bsmUnavailable:
+        ret.leftBlindspot = (bsd_rcta["L_ADJACENT"] == 1) or (bsd_rcta["L_APPROACHING"] == 1)
+        ret.rightBlindspot = (bsd_rcta["R_ADJACENT"] == 1) or (bsd_rcta["R_APPROACHING"] == 1)
 
     cp_transmission = cp_alt if self.CP.flags & SubaruFlags.HYBRID else cp
     can_gear = int(cp_transmission.vl["Transmission"]["Gear"])
@@ -138,6 +141,22 @@ class CarState(CarStateBase):
       self.es_infotainment_msg = copy.copy(cp_cam.vl["ES_Infotainment"])
 
     return ret
+
+  @staticmethod
+  def _bsd_unavailable(cp: CANParser) -> bool:
+    """Return True if BSD_RCTA (0x228) is timed out or reporting a radar fault/disabled state.
+
+    TODO(subaru-bsm): Decode the SRVD fault/disabled bit(s) in BSD_RCTA (0x228) once captured on
+    comma hardware during a B2328 / "BSD/RCTA Disabled" dropout (bytes 1..7 of _subaru_global.dbc
+    BO_ 552 currently leave 48 bits unmapped) and OR that signal into this check.
+    """
+    bsd_msg = cp.dbc.name_to_msg.get("BSD_RCTA")
+    if bsd_msg is None:
+      return True
+    state = cp.message_states.get(bsd_msg.address)
+    if state is None:
+      return True
+    return not state.valid(cp._last_update_nanos, cp.bus_timeout)
 
   @staticmethod
   def get_can_parsers(CP):
