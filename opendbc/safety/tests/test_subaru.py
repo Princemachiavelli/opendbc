@@ -24,6 +24,7 @@ class SubaruMsg(enum.IntEnum):
   ES_DashStatus     = 0x321
   ES_LKAS_State     = 0x322
   ES_Infotainment   = 0x323
+  ES_LKAS_Alert     = 0x3c4
 
 
 SUBARU_MAIN_BUS = 0
@@ -185,6 +186,28 @@ class TestSubaruGen2AngleStockLongitudinalSafety(TestSubaruStockLongitudinalSafe
   RELAY_MALFUNCTION_ADDRS = {SUBARU_MAIN_BUS: (SubaruMsg.ES_LKAS_ANGLE, SubaruMsg.ES_DashStatus, SubaruMsg.ES_LKAS_State,
                                                SubaruMsg.ES_Infotainment)}
   FWD_BLACKLISTED_ADDRS = fwd_blacklisted_addr(SubaruMsg.ES_LKAS_ANGLE)
+
+
+class TestSubaruGen2AngleAlertStockLongitudinalSafety(TestSubaruGen2AngleStockLongitudinalSafety):
+  SAFETY_PARAM = SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.LKAS_ANGLE | SubaruSafetyFlags.ASCENT_LKAS_ALERT
+  TX_MSGS = lkas_tx_msgs(SUBARU_ALT_BUS, SubaruMsg.ES_LKAS_ANGLE) + [[SubaruMsg.ES_LKAS_Alert, SUBARU_MAIN_BUS]]
+  RELAY_MALFUNCTION_ADDRS = {SUBARU_MAIN_BUS: (SubaruMsg.ES_LKAS_ANGLE, SubaruMsg.ES_DashStatus, SubaruMsg.ES_LKAS_State,
+                                               SubaruMsg.ES_Infotainment, SubaruMsg.ES_LKAS_Alert)}
+  FWD_BLACKLISTED_ADDRS = {SUBARU_CAM_BUS: [SubaruMsg.ES_LKAS_ANGLE, SubaruMsg.ES_DashStatus, SubaruMsg.ES_LKAS_State,
+                                            SubaruMsg.ES_Infotainment, SubaruMsg.ES_LKAS_Alert]}
+
+  def test_ascent_lkas_alert_tx(self):
+    valid = self.packer.make_can_msg_safety("ES_LKAS_Alert", SUBARU_MAIN_BUS, {"COUNTER": 3, "LKAS_Alert_Msg": 0})
+    self.assertTrue(self._tx(valid))
+
+    bad_csum = self.packer.make_can_msg_safety("ES_LKAS_Alert", SUBARU_MAIN_BUS, {"COUNTER": 3, "LKAS_Alert_Msg": 0})
+    bad_csum.data[0] ^= 0xFF
+    self.assertFalse(self._tx(bad_csum))
+
+  def test_ascent_lkas_alert_requires_lkas_angle(self):
+    self.safety.set_safety_hooks(self.SAFETY_MODEL, SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.ASCENT_LKAS_ALERT)
+    msg = self.packer.make_can_msg_safety("ES_LKAS_Alert", SUBARU_MAIN_BUS, {"COUNTER": 1})
+    self.assertFalse(self._tx(msg))
 
 
 if __name__ == "__main__":
