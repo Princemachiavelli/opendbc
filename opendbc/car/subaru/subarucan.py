@@ -48,7 +48,7 @@ def create_es_lkas_alert(packer, es_lkas_alert_msg, lateral_active, visual_alert
     elif values["LKAS_Alert_Msg"] == 0:
       if values["LKAS_Alert"] in (27, 30):
         values["LKAS_Alert"] = 0
-        if values["LKAS_HUD_Lights"] in (1, 2, 4):
+        if values["LKAS_HUD_Lights"] in (1, 2, 4, 48):
           values["LKAS_HUD_Lights"] = 0
       elif values["LKAS_Alert"] == 0 and values["LKAS_HUD_Lights"] == 2:
         values["LKAS_HUD_Lights"] = 0

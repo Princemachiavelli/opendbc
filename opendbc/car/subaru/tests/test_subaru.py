@@ -88,6 +88,11 @@ class TestSubaruAscentLkasAlert(unittest.TestCase):
     out = self._decode(create_es_lkas_alert(packer, lkas_off, True, VisualAlert.none))
     assert out["LKAS_Alert"] == 0 and out["LKAS_Alert_Msg"] == 0 and out["LKAS_HUD_Lights"] == 0
 
+    # Escalated hands-on beep + red 4-LED flash (observed as (30, 0, 48) on Ascent 2023) suppressed
+    red_hands_on = dict(base, LKAS_Alert=30, LKAS_Alert_Msg=0, LKAS_HUD_Lights=48)
+    out = self._decode(create_es_lkas_alert(packer, red_hands_on, True, VisualAlert.none))
+    assert out["LKAS_Alert"] == 0 and out["LKAS_Alert_Msg"] == 0 and out["LKAS_HUD_Lights"] == 0
+
     yellow_flash = dict(base, LKAS_Alert=0, LKAS_Alert_Msg=0, LKAS_HUD_Lights=2)
     out = self._decode(create_es_lkas_alert(packer, yellow_flash, True, VisualAlert.none))
     assert out["LKAS_Alert"] == 0 and out["LKAS_HUD_Lights"] == 0
