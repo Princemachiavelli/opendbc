@@ -145,12 +145,12 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
       .frequency = 50U,
     };
 
-    // NOTE: based off the Crosstrek 2024-2026
+    // NOTE: Ascent 2023 geometry (wheelbase 2.89 m, steer_ratio 13.5)
     // referenced also at get_safety_CP() in carcontroller.py
     const AngleSteeringParams SUBARU_STEERING_PARAMS = {
-      .slip_factor = -0.0006281955319491566,  // calc_slip_factor(VM)
-      .steer_ratio = 13.0,
-      .wheelbase = 2.67,
+      .slip_factor = -0.0005803744645408156,  // calc_slip_factor(VM)
+      .steer_ratio = 13.5,
+      .wheelbase = 2.89,
     };
 
     int desired_angle = GET_BYTES_LE(msg, 5, 3) & 0x1FFFFU;

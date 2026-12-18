@@ -37,14 +37,21 @@ def create_es_lkas_alert(packer, es_lkas_alert_msg, lateral_active, visual_alert
     "Signal2",
   ]}
 
-  # Suppress stock EyeSight hands-on nag on 0x3C4 while openpilot is actively steering
+  # Suppress stock EyeSight hands-on nag and LKAS-disabled alerts on 0x3C4 while openpilot is actively steering
   if lateral_active and visual_alert != VisualAlert.steerRequired:
     if values["LKAS_Alert_Msg"] in (1, 7):
       values["LKAS_Alert_Msg"] = 0
       if values["LKAS_HUD_Lights"] in (1, 2, 4, 48):
         values["LKAS_HUD_Lights"] = 0
-      if values["LKAS_Alert"] in (24, 25, 27, 28, 30):
+      if values["LKAS_Alert"] in (24, 27, 28, 30):
         values["LKAS_Alert"] = 0
+    elif values["LKAS_Alert_Msg"] == 0:
+      if values["LKAS_Alert"] in (27, 30):
+        values["LKAS_Alert"] = 0
+        if values["LKAS_HUD_Lights"] in (1, 2, 4):
+          values["LKAS_HUD_Lights"] = 0
+      elif values["LKAS_Alert"] == 0 and values["LKAS_HUD_Lights"] == 2:
+        values["LKAS_HUD_Lights"] = 0
 
   return packer.make_can_msg("ES_LKAS_Alert", 0, values)
 

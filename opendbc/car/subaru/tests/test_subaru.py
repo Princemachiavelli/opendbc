@@ -83,6 +83,20 @@ class TestSubaruAscentLkasAlert(unittest.TestCase):
     out = self._decode(create_es_lkas_alert(packer, flashing, True, VisualAlert.none))
     assert out["LKAS_Alert"] == 0 and out["LKAS_Alert_Msg"] == 0 and out["LKAS_HUD_Lights"] == 0
 
+    # Stock LKAS-disabled chime + yellow rapid flash (observed on Ascent 2023 when EyeSight drops out) suppressed
+    lkas_off = dict(base, LKAS_Alert=27, LKAS_Alert_Msg=0, LKAS_HUD_Lights=2)
+    out = self._decode(create_es_lkas_alert(packer, lkas_off, True, VisualAlert.none))
+    assert out["LKAS_Alert"] == 0 and out["LKAS_Alert_Msg"] == 0 and out["LKAS_HUD_Lights"] == 0
+
+    yellow_flash = dict(base, LKAS_Alert=0, LKAS_Alert_Msg=0, LKAS_HUD_Lights=2)
+    out = self._decode(create_es_lkas_alert(packer, yellow_flash, True, VisualAlert.none))
+    assert out["LKAS_Alert"] == 0 and out["LKAS_HUD_Lights"] == 0
+
+    # Lead car change chime (25) is preserved
+    lead_chime = dict(base, LKAS_Alert=25, LKAS_Alert_Msg=0, LKAS_HUD_Lights=0)
+    out = self._decode(create_es_lkas_alert(packer, lead_chime, True, VisualAlert.none))
+    assert out["LKAS_Alert"] == 25 and out["ACC_Lead_LED"] == 1
+
     # Passed through unchanged when disengaged or when openpilot itself asks for steering
     out = self._decode(create_es_lkas_alert(packer, base, False, VisualAlert.none))
     assert out["LKAS_Alert_Msg"] == 1 and out["LKAS_HUD_Lights"] == 4

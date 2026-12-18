@@ -15,12 +15,9 @@ MAX_STEER_RATE_FRAMES = 7  # tx control frames needed before torque can be cut
 
 
 def get_safety_CP():
-  # match safety: Crosstrek 2024+ steer ratio (13.0), the lowest of the angle LKAS cars
-  # Forester 2022 has the same wheelbase and mass as the Crosstrek
+  # match safety: Ascent 2023 geometry (wheelbase 2.89 m, steer_ratio 13.5)
   from opendbc.car.subaru.interface import CarInterface
-  CP = CarInterface.get_non_essential_params(CAR.SUBARU_FORESTER_2022)
-  CP.steerRatio = 13.0
-  return CP
+  return CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023)
 
 
 class CarController(CarControllerBase):
