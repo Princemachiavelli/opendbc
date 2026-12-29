@@ -131,12 +131,25 @@ class CarController(CarControllerBase):
     # *** longitudinal ***
 
     if CC.longActive:
-      apply_throttle = int(round(np.interp(actuators.accel, CarControllerParams.THROTTLE_LOOKUP_BP, CarControllerParams.THROTTLE_LOOKUP_V)))
-      apply_rpm = int(round(np.interp(actuators.accel, CarControllerParams.RPM_LOOKUP_BP, CarControllerParams.RPM_LOOKUP_V)))
+      if self.CP.flags & SubaruFlags.ASCENT_LKAS_ALERT:
+        # Ascent 2023 empirical tune (routes 00000010, 0000002c, 0000002e):
+        # - CVT engine braking (808) on cmdAccel < 0
+        # - Piecewise throttle curve clearing the ~2150 rolling-resistance threshold
+        # - Exact stock EyeSight 1200 RPM engaged floor
+        apply_throttle = int(round(np.interp(actuators.accel, [-1.0, 0.0, 0.15, 0.5, 1.0, 2.0],
+                                             [CarControllerParams.THROTTLE_ENGINE_BRAKE,
+                                              CarControllerParams.THROTTLE_INACTIVE,
+                                              2150, 2550, 2950,
+                                              CarControllerParams.THROTTLE_MAX])))
+        apply_rpm = int(round(np.interp(actuators.accel, [0.0, 2.0], [1200, CarControllerParams.RPM_MAX])))
+      else:
+        apply_throttle = int(round(np.interp(actuators.accel, CarControllerParams.THROTTLE_LOOKUP_BP, CarControllerParams.THROTTLE_LOOKUP_V)))
+        apply_rpm = int(round(np.interp(actuators.accel, CarControllerParams.RPM_LOOKUP_BP, CarControllerParams.RPM_LOOKUP_V)))
       apply_brake = int(round(np.interp(actuators.accel, CarControllerParams.BRAKE_LOOKUP_BP, CarControllerParams.BRAKE_LOOKUP_V)))
 
       # limit min and max values
-      cruise_throttle = np.clip(apply_throttle, CarControllerParams.THROTTLE_MIN, CarControllerParams.THROTTLE_MAX)
+      throttle_max = int(np.interp(CS.out.vEgo, [20.0, 35.0], [CarControllerParams.THROTTLE_MAX, 2800]))
+      cruise_throttle = np.clip(apply_throttle, CarControllerParams.THROTTLE_MIN, throttle_max)
       cruise_rpm = np.clip(apply_rpm, CarControllerParams.RPM_MIN, CarControllerParams.RPM_MAX)
       cruise_brake = np.clip(apply_brake, CarControllerParams.BRAKE_MIN, CarControllerParams.BRAKE_MAX)
     else:
@@ -181,20 +194,25 @@ class CarController(CarControllerBase):
           can_sends.append(subarucan.create_es_infotainment(self.packer, self.frame // 10, CS.es_infotainment_msg, hud_control.visualAlert))
 
       # ES_Distance can't cancel on angle LKAS, but EyeSight cancels by itself when the driver unbuckles or brakes
-      if self.CP.flags & SubaruFlags.LKAS_ANGLE:
+      if (self.CP.flags & SubaruFlags.LKAS_ANGLE) and not self.CP.openpilotLongitudinalControl:
         for msg in CS.dashlights_msgs:
           can_sends.append(subarucan.create_dashlights(self.packer, msg, pcm_cancel_cmd and not (CS.out.brakePressed or CS.out.stockAeb)))
 
       if self.CP.openpilotLongitudinalControl:
         if self.frame % 5 == 0:
+          long_bus = CanBus.alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else CanBus.main
           can_sends.append(subarucan.create_es_status(self.packer, self.frame // 5, CS.es_status_msg,
-                                                      self.CP.openpilotLongitudinalControl, CC.longActive, cruise_rpm))
+                                                      self.CP.openpilotLongitudinalControl, CC.longActive, cruise_rpm,
+                                                      brake_lights=cruise_brake > 0, bus=long_bus))
 
           can_sends.append(subarucan.create_es_brake(self.packer, self.frame // 5, CS.es_brake_msg,
-                                                     self.CP.openpilotLongitudinalControl, CC.longActive, cruise_brake))
+                                                     self.CP.openpilotLongitudinalControl, CC.longActive, cruise_brake, bus=long_bus))
 
-          can_sends.append(subarucan.create_es_distance(self.packer, self.frame // 5, CS.es_distance_msg, 0, pcm_cancel_cmd,
+          can_sends.append(subarucan.create_es_distance(self.packer, self.frame // 5, CS.es_distance_msg, long_bus, pcm_cancel_cmd,
                                                         self.CP.openpilotLongitudinalControl, cruise_brake > 0, cruise_throttle))
+          if self.CP.flags & SubaruFlags.ASCENT_LKAS_ALERT:
+            can_sends.append(subarucan.create_es_distance_22c(self.frame // 5, CC.longActive, cruise_brake > 0,
+                                                              cruise_throttle, pcm_cancel_cmd, bus=long_bus))
       else:
         if pcm_cancel_cmd:
           if not (self.CP.flags & (SubaruFlags.HYBRID | SubaruFlags.LKAS_ANGLE)):
@@ -206,15 +224,26 @@ class CarController(CarControllerBase):
         if self.frame % 100 == 0:
           can_sends.append(make_tester_present_msg(GLOBAL_ES_ADDR, CanBus.camera, suppress_response=True))
 
-        # Create all of the other eyesight messages to keep the rest of the car happy when eyesight is disabled
+        # Poll EyeSight steering-wheel cruise buttons via UDS DID 0x1530 (20 Hz, staggered from TesterPresent)
+        if self.frame % 5 == 2:
+          can_sends.append((GLOBAL_ES_ADDR, b"\x03\x22\x15\x30\x00\x00\x00\x00", CanBus.camera))
+
+        # Auto High Beam (0x22A, 20 Hz): active when engaged > 22 mph and no lead vehicle ahead
         if self.frame % 5 == 0:
-          can_sends.append(subarucan.create_es_highbeamassist(self.packer))
+          high_beam_req = bool(CC.enabled and (CS.out.vEgo > 10.0) and (not hud_control.leadVisible))
+          can_sends.append(subarucan.create_es_highbeamassist(self.packer, self.frame // 5, hba_available=True, high_beam_req=high_beam_req))
 
         if self.frame % 10 == 0:
-          can_sends.append(subarucan.create_es_static_1(self.packer))
+          can_sends.append(subarucan.create_es_static_1(self.packer, self.frame // 10))
+          if self.CP.flags & SubaruFlags.ASCENT_LKAS_ALERT:
+            if CS.es_lkas_alert_msg is None:
+              can_sends.append(subarucan.create_es_lkas_alert_neutral(self.packer, self.frame // 10))
+            can_sends.extend(subarucan.create_es_ascent_keepalives())
 
         if self.frame % 2 == 0:
-          can_sends.append(subarucan.create_es_static_2(self.packer))
+          can_sends.append(subarucan.create_es_static_2(self.packer, self.frame // 2, cruise_brake))
+          if self.CP.flags & SubaruFlags.LKAS_ANGLE:
+            can_sends.append(subarucan.create_es_lkas_keepalive(self.frame // 2))
 
     new_actuators = actuators.as_builder()
     new_actuators.torque = self.apply_torque_last / self.p.STEER_MAX

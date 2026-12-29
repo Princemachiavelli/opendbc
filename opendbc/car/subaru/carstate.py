@@ -1,10 +1,12 @@
 import copy
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, structs
+from opendbc.car import Bus, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.interfaces import CarStateBase
 from opendbc.car.subaru.values import DBC, CanBus, SubaruFlags
 from opendbc.car import CanSignalRateCalculator
+
+ButtonType = structs.CarState.ButtonEvent.Type
 
 
 class CarState(CarStateBase):
@@ -14,6 +16,7 @@ class CarState(CarStateBase):
     self.shifter_values = can_define.dv["Transmission"]["Gear"]
 
     self.angle_rate_calulator = CanSignalRateCalculator(50)
+    self.uds_buttons = 0
 
   def update(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
@@ -29,8 +32,9 @@ class CarState(CarStateBase):
       cp_brakes = cp_alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else cp
       ret.brakePressed = cp_brakes.vl["Brake_Status"]["Brake"] == 1
 
+    eyesight_disabled = bool(self.CP.flags & SubaruFlags.DISABLE_EYESIGHT)
     cp_es_distance = cp_alt if self.CP.flags & (SubaruFlags.GLOBAL_GEN2 | SubaruFlags.HYBRID) else cp_cam
-    if not (self.CP.flags & SubaruFlags.HYBRID):
+    if not (self.CP.flags & SubaruFlags.HYBRID) and not eyesight_disabled:
       eyesight_fault = bool(cp_es_distance.vl["ES_Distance"]["Cruise_Fault"])
 
       # if openpilot is controlling long, an eyesight fault is a non-critical fault. otherwise it's an ACC fault
@@ -83,7 +87,7 @@ class CarState(CarStateBase):
     cp_cruise = cp_alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else cp
     cp_es_brake = cp_alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else cp_cam
 
-    if self.CP.flags & (SubaruFlags.HYBRID | SubaruFlags.LKAS_ANGLE):
+    if (self.CP.flags & (SubaruFlags.HYBRID | SubaruFlags.LKAS_ANGLE)) and not self.CP.openpilotLongitudinalControl:
       # ES_DashStatus->Cruise_Activated_Dash is likely intended for the dash display only, as it falls
       # during user gas override and at standstill. ES_Status is missing on hybrid, so we use ES_Brake instead
 
@@ -93,10 +97,28 @@ class CarState(CarStateBase):
       cruise_msg = "ES_Status" if self.CP.flags & SubaruFlags.LKAS_ANGLE else "ES_Brake"
       ret.cruiseState.enabled = cp_es_brake.vl[cruise_msg]['Cruise_Activated'] != 0
       ret.cruiseState.available = cp_cam.vl["ES_DashStatus"]['Cruise_On'] != 0
+    elif eyesight_disabled and (self.CP.flags & SubaruFlags.LKAS_ANGLE):
+      # 3-camera Ascent 2023 steering-wheel cruise buttons arrive via EyeSight UDS DID 0x1530 (0x78F):
+      # bit 0 (0x01) = Main/Cancel, bit 1 (0x02) = Set/-, bit 2 (0x04) = Res/+
+      prev_uds_buttons = self.uds_buttons
+      for hdr, data0 in zip(cp_cam.vl_all["ES_UDS_Response"]["UDS_Header"],
+                            cp_cam.vl_all["ES_UDS_Response"]["Data0"], strict=True):
+        if int(hdr) == 0x30156204:
+          self.uds_buttons = int(data0) & 0x07
+      ret.buttonEvents = [
+        *create_button_events(int(bool(self.uds_buttons & 0x01)), int(bool(prev_uds_buttons & 0x01)), {1: ButtonType.cancel}),
+        *create_button_events(int(bool(self.uds_buttons & 0x02)), int(bool(prev_uds_buttons & 0x02)), {1: ButtonType.decelCruise}),
+        *create_button_events(int(bool(self.uds_buttons & 0x04)), int(bool(prev_uds_buttons & 0x04)), {1: ButtonType.accelCruise}),
+      ]
+      ret.cruiseState.available = True
+      ret.cruiseState.enabled = False
     else:
       ret.cruiseState.enabled = cp_cruise.vl["CruiseControl"]["Cruise_Activated"] != 0
       ret.cruiseState.available = cp_cruise.vl["CruiseControl"]["Cruise_On"] != 0
-    ret.cruiseState.speed = cp_cam.vl["ES_DashStatus"]["Cruise_Set_Speed"] * CV.KPH_TO_MS
+    if not eyesight_disabled:
+      ret.cruiseState.speed = cp_cam.vl["ES_DashStatus"]["Cruise_Set_Speed"] * CV.KPH_TO_MS
+    else:
+      ret.cruiseState.speed = 0.0
 
     if (self.CP.flags & SubaruFlags.PREGLOBAL and cp.vl["Dash_State2"]["UNITS"] == 1) or \
        (not (self.CP.flags & SubaruFlags.PREGLOBAL) and cp.vl["Dashlights"]["UNITS"] == 1):
@@ -114,40 +136,51 @@ class CarState(CarStateBase):
       self.ready = not cp_cam.vl["ES_DashStatus"]["Not_Ready_Startup"]
     else:
       ret.steerFaultTemporary = cp.vl["Steering_Torque"]["Steer_Warning"] == 1
-      ret.cruiseState.nonAdaptive = cp_cam.vl["ES_DashStatus"]["Conventional_Cruise"] == 1
-      ret.cruiseState.standstill = cp_cam.vl["ES_DashStatus"]["Cruise_State"] == 3
-      ret.stockFcw = (cp_cam.vl["ES_LKAS_State"]["LKAS_Alert"] == 1) or \
-                     (cp_cam.vl["ES_LKAS_State"]["LKAS_Alert"] == 2)
-
-      self.es_lkas_state_msg = copy.copy(cp_cam.vl["ES_LKAS_State"])
-      self.es_brake_msg = copy.copy(cp_es_brake.vl["ES_Brake"])
       dashlights = cp.vl_all["Dashlights"]
       self.dashlights_msgs = [dict(zip(dashlights, vals, strict=True)) for vals in zip(*dashlights.values(), strict=True)]
+      if not eyesight_disabled:
+        ret.cruiseState.nonAdaptive = cp_cam.vl["ES_DashStatus"]["Conventional_Cruise"] == 1
+        ret.cruiseState.standstill = cp_cam.vl["ES_DashStatus"]["Cruise_State"] == 3
+        ret.stockFcw = (cp_cam.vl["ES_LKAS_State"]["LKAS_Alert"] == 1) or \
+                       (cp_cam.vl["ES_LKAS_State"]["LKAS_Alert"] == 2)
 
-      # TODO: Hybrid cars don't have ES_Distance, need a replacement
-      if not (self.CP.flags & SubaruFlags.HYBRID):
-        # 8 is known AEB, there are a few other values related to AEB we ignore
-        ret.stockAeb = (cp_es_distance.vl["ES_Brake"]["AEB_Status"] == 8) and \
-                       (cp_es_distance.vl["ES_Brake"]["Brake_Pressure"] != 0)
+        self.es_lkas_state_msg = copy.copy(cp_cam.vl["ES_LKAS_State"])
+        self.es_brake_msg = copy.copy(cp_es_brake.vl["ES_Brake"])
 
-        self.es_status_msg = copy.copy(cp_es_brake.vl["ES_Status"])
+        # TODO: Hybrid cars don't have ES_Distance, need a replacement
+        if not (self.CP.flags & SubaruFlags.HYBRID):
+          # 8 is known AEB, there are a few other values related to AEB we ignore
+          ret.stockAeb = (cp_es_distance.vl["ES_Brake"]["AEB_Status"] == 8) and \
+                         (cp_es_distance.vl["ES_Brake"]["Brake_Pressure"] != 0)
+
+          self.es_status_msg = copy.copy(cp_es_brake.vl["ES_Status"])
+          self.cruise_control_msg = copy.copy(cp_cruise.vl["CruiseControl"])
+      else:
+        self.es_lkas_state_msg = {}
+        self.es_brake_msg = {}
+        self.es_status_msg = {}
         self.cruise_control_msg = copy.copy(cp_cruise.vl["CruiseControl"])
 
     if not (self.CP.flags & SubaruFlags.HYBRID):
-      self.es_distance_msg = copy.copy(cp_es_distance.vl["ES_Distance"])
+      self.es_distance_msg = {} if eyesight_disabled else copy.copy(cp_es_distance.vl["ES_Distance"])
 
-    self.es_dashstatus_msg = copy.copy(cp_cam.vl["ES_DashStatus"])
+    self.es_dashstatus_msg = {} if eyesight_disabled else copy.copy(cp_cam.vl["ES_DashStatus"])
     self.es_lkas_alert_msg = None
-    if self.CP.flags & SubaruFlags.ASCENT_LKAS_ALERT and len(cp_cam.vl_all["ES_LKAS_Alert"]["COUNTER"]) > 0:
+    if not eyesight_disabled and (self.CP.flags & SubaruFlags.ASCENT_LKAS_ALERT) and len(cp_cam.vl_all["ES_LKAS_Alert"]["COUNTER"]) > 0:
       self.es_lkas_alert_msg = copy.copy(cp_cam.vl["ES_LKAS_Alert"])
     if self.CP.flags & SubaruFlags.SEND_INFOTAINMENT:
-      self.es_infotainment_msg = copy.copy(cp_cam.vl["ES_Infotainment"])
+      self.es_infotainment_msg = {} if eyesight_disabled else copy.copy(cp_cam.vl["ES_Infotainment"])
 
     return ret
 
   @staticmethod
   def get_can_parsers(CP):
-    cam_msgs = [("ES_LKAS_Alert", 0)] if CP.flags & SubaruFlags.ASCENT_LKAS_ALERT else []
+    if CP.flags & SubaruFlags.DISABLE_EYESIGHT:
+      cam_msgs = [("ES_UDS_Response", 0)]
+    elif CP.flags & SubaruFlags.ASCENT_LKAS_ALERT:
+      cam_msgs = [("ES_LKAS_Alert", 0)]
+    else:
+      cam_msgs = []
     return {
       Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus.main),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], cam_msgs, CanBus.camera),

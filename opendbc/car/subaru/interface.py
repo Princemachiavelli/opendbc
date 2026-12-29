@@ -97,10 +97,14 @@ class CarInterface(CarInterfaceBase):
     else:
       raise ValueError(f"unknown car: {candidate}")
 
-    # TODO: the longitudinal limits need to be speed-dependent, so alpha long is disabled for now
-    # revert this in the PR that re-enables Subaru longitudinal: https://github.com/commaai/opendbc/pull/3689
-    ret.alphaLongitudinalAvailable = False
+    # Re-enabled for Ascent 2023 with speed-dependent longitudinal safety limits in subaru.h
+    ret.alphaLongitudinalAvailable = (candidate == CAR.SUBARU_ASCENT_2023) and bool(ret.flags & SubaruFlags.ASCENT_LKAS_ALERT)
     ret.openpilotLongitudinalControl = alpha_long and ret.alphaLongitudinalAvailable
+    if ret.openpilotLongitudinalControl:
+      ret.autoResumeSng = True
+      ret.pcmCruise = False
+      ret.longitudinalTuning.kiBP = [0., 5., 35.]
+      ret.longitudinalTuning.kiV = [0.8, 0.6, 0.4]
 
     if ret.flags & SubaruFlags.GLOBAL_GEN2 and ret.openpilotLongitudinalControl:
       ret.flags |= SubaruFlags.DISABLE_EYESIGHT.value

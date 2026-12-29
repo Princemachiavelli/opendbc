@@ -57,7 +57,7 @@ def create_es_lkas_alert(packer, es_lkas_alert_msg, lateral_active, visual_alert
 
 
 def create_es_distance(packer, frame, es_distance_msg, bus, pcm_cancel_cmd, long_enabled = False, brake_cmd = False, cruise_throttle = 0):
-  values = {s: es_distance_msg[s] for s in [
+  values = {s: es_distance_msg.get(s, 0) for s in [
     "CHECKSUM",
     "Signal1",
     "Cruise_Fault",
@@ -82,6 +82,13 @@ def create_es_distance(packer, frame, es_distance_msg, bus, pcm_cancel_cmd, long
   values["COUNTER"] = frame % 0x10
 
   if long_enabled:
+    if not es_distance_msg:
+      # Empirical Ascent 2023 stock 0x221 defaults when EyeSight is disabled
+      values["Signal1"] = 5
+      values["Signal2"] = 1
+      values["Signal4"] = 1
+      values["Close_Distance"] = 255 * 0.019607
+
     values["Cruise_Throttle"] = cruise_throttle
 
     # Do not disable openpilot on Eyesight Soft Disable, if openpilot is controlling long
@@ -106,7 +113,7 @@ def create_dashlights(packer, dashlights_msg, pcm_cancel_cmd):
 
 
 def create_es_lkas_state(packer, frame, es_lkas_state_msg, enabled, visual_alert, left_line, right_line, left_lane_depart, right_lane_depart):
-  values = {s: es_lkas_state_msg[s] for s in [
+  values = {s: es_lkas_state_msg.get(s, 0) for s in [
     "CHECKSUM",
     "LKAS_Alert_Msg",
     "Signal1",
@@ -170,7 +177,7 @@ def create_es_lkas_state(packer, frame, es_lkas_state_msg, enabled, visual_alert
 
 
 def create_es_dashstatus(packer, frame, dashstatus_msg, enabled, long_enabled, long_active, lead_visible):
-  values = {s: dashstatus_msg[s] for s in [
+  values = {s: dashstatus_msg.get(s, 0) for s in [
     "CHECKSUM",
     "PCB_Off",
     "LDW_Off",
@@ -219,8 +226,8 @@ def create_es_dashstatus(packer, frame, dashstatus_msg, enabled, long_enabled, l
   return packer.make_can_msg("ES_DashStatus", CanBus.main, values)
 
 
-def create_es_brake(packer, frame, es_brake_msg, long_enabled, long_active, brake_value):
-  values = {s: es_brake_msg[s] for s in [
+def create_es_brake(packer, frame, es_brake_msg, long_enabled, long_active, brake_value, bus=CanBus.main):
+  values = {s: es_brake_msg.get(s, 0) for s in [
     "CHECKSUM",
     "Signal1",
     "Brake_Pressure",
@@ -243,11 +250,11 @@ def create_es_brake(packer, frame, es_brake_msg, long_enabled, long_active, brak
     values["Cruise_Brake_Active"] = brake_value > 0
     values["Cruise_Brake_Lights"] = brake_value >= 70
 
-  return packer.make_can_msg("ES_Brake", CanBus.main, values)
+  return packer.make_can_msg("ES_Brake", bus, values)
 
 
-def create_es_status(packer, frame, es_status_msg, long_enabled, long_active, cruise_rpm):
-  values = {s: es_status_msg[s] for s in [
+def create_es_status(packer, frame, es_status_msg, long_enabled, long_active, cruise_rpm, brake_lights=False, bus=CanBus.main):
+  values = {s: es_status_msg.get(s, 0) for s in [
     "CHECKSUM",
     "Signal1",
     "Cruise_Fault",
@@ -265,13 +272,14 @@ def create_es_status(packer, frame, es_status_msg, long_enabled, long_active, cr
     values["Cruise_Fault"] = 0
 
     values["Cruise_Activated"] = long_active
+    values["Brake_Lights"] = brake_lights
 
-  return packer.make_can_msg("ES_Status", CanBus.main, values)
+  return packer.make_can_msg("ES_Status", bus, values)
 
 
 def create_es_infotainment(packer, frame, es_infotainment_msg, visual_alert):
   # Filter stock LKAS disabled and Keep hands on steering wheel OFF alerts
-  values = {s: es_infotainment_msg[s] for s in [
+  values = {s: es_infotainment_msg.get(s, 0) for s in [
     "CHECKSUM",
     "LKAS_State_Infotainment",
     "LKAS_Blue_Lines",
@@ -295,28 +303,97 @@ def create_es_infotainment(packer, frame, es_infotainment_msg, visual_alert):
   return packer.make_can_msg("ES_Infotainment", CanBus.main, values)
 
 
-def create_es_highbeamassist(packer):
+def create_es_highbeamassist(packer, frame=0, hba_available=True, high_beam_req=False):
+  # Empirical Ascent 2023 0x22A payload (bus 2->0, 20 Hz):
+  # byte 0 = Subaru checksum, byte 1 = (HBA_Available << 5) | (frame & 0xF),
+  # byte 2 = 0x3C when requesting high beams vs 0x0C standby, bytes 3..7 = 00 80 FF 7F 00
+  data = bytearray([
+    0x00,
+    (0x20 if hba_available else 0x00) | (frame & 0x0F),
+    0x3C if (hba_available and high_beam_req) else 0x0C,
+    0x00,
+    0x80,
+    0xFF,
+    0x7F,
+    0x00,
+  ])
+  data[0] = (0x2A + 0x02 + sum(data[1:])) & 0xFF
+  return (0x22A, bytes(data), CanBus.main)
+
+
+def create_es_lkas_alert_neutral(packer, frame=0):
   values = {
-    "HBA_Available": False,
+    "COUNTER": frame % 0x10,
+    "Signal1": 0,
+    "LKAS_Alert": 0,
+    "LKAS_Alert_Msg": 0,
+    "LKAS_HUD_Lights": 0,
+    "ACC_Lead_LED": 0,
+    "Signal2": 0,
   }
-
-  return packer.make_can_msg("ES_HighBeamAssist", CanBus.main, values)
-
-
-def create_es_static_1(packer):
-  values = {
-    "SET_3": 3,
-  }
-
-  return packer.make_can_msg("ES_STATIC_1", CanBus.main, values)
+  return packer.make_can_msg("ES_LKAS_Alert", CanBus.main, values)
 
 
-def create_es_static_2(packer):
-  values = {
-    "SET_3": 3,
-  }
+def create_es_static_1(packer, frame=0):
+  # Empirical Ascent 2023 3-camera EyeSight 0x325 keep-alive: byte1_hi=0x70, byte2=0xC0
+  data = bytearray([0x00, 0x70 | (frame & 0x0F), 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00])
+  data[0] = (0x25 + 0x03 + sum(data[1:])) & 0xFF
+  return (0x325, bytes(data), CanBus.main)
 
-  return packer.make_can_msg("ES_STATIC_2", CanBus.main, values)
+
+def create_es_static_2(packer, frame=0, brake_value=0):
+  # Empirical Ascent 2023 0x121 (bus 2->0, 50 Hz): mirrors Brake_Pressure in bytes 4..5 (LE)
+  # with standard Subaru additive checksum, byte1 = 0x80 | (frame & 0xF), byte2 = 0x01.
+  bp = max(0, min(600, int(brake_value)))
+  data = bytearray([
+    0x00,
+    0x80 | (frame & 0x0F),
+    0x01,
+    0x00,
+    bp & 0xFF,
+    (bp >> 8) & 0xFF,
+    0x00,
+    0x00,
+  ])
+  data[0] = (0x21 + 0x01 + sum(data[1:])) & 0xFF
+  return (0x121, bytes(data), CanBus.main)
+
+
+def create_es_distance_22c(frame, long_active, brake_cmd, cruise_throttle, pcm_cancel_cmd=False, bus=CanBus.alt):
+  # Empirical Ascent 2023 3-camera EyeSight 0x22C (bus 1, 20 Hz): redundant mirror of 0x221 (ES_Distance)
+  # with standard Subaru additive checksum (no SecOC).
+  throttle = 1818 if pcm_cancel_cmd else (int(cruise_throttle) & 0x1FFF)
+  data = bytearray([
+    0x00,
+    0x70 | (frame & 0x0F),
+    throttle & 0xFF,
+    ((throttle >> 8) & 0x1F) | 0x20,
+    0x80 | (0x10 if brake_cmd else 0x00),
+    0xFF,
+    0x00,
+    (0x90 if long_active else 0x00) | (0x01 if pcm_cancel_cmd else 0x00),
+  ])
+  data[0] = (0x2C + 0x02 + sum(data[1:])) & 0xFF
+  return (0x22C, bytes(data), bus)
+
+
+def create_es_lkas_keepalive(frame=0):
+  # Empirical Ascent 2023 0x122 (ES_LKAS, 50 Hz) idle keep-alive while EyeSight is disabled:
+  # byte0 = Subaru checksum, byte1 = 0x20 | (frame & 0xF), bytes[2..7] = 0 (zero torque / steer_req=0)
+  data = bytearray([0x00, 0x20 | (frame & 0x0F), 0x00, 0x00, 0x00, 0x00, 0x00, 0x00])
+  data[0] = (0x22 + 0x01 + sum(data[1:])) & 0xFF
+  return (0x122, bytes(data), CanBus.main)
+
+
+def create_es_ascent_keepalives():
+  # Empirical Ascent 2023 3-camera EyeSight 10 Hz bus-2 idle keep-alives (CAN_FINDINGS.md)
+  return [
+    (0x324, b"\x00\x00\x00\x00\x00\x00\x00\x00", CanBus.main),
+    (0x326, b"\x00\x00\x00\x00\x00\x00\x00\x00", CanBus.main),
+    (0x327, b"\x00\x00\x00\x00\x00\x00\x00\x00", CanBus.main),
+    (0x3C5, b"\x00\x00\x00\x10\x40\x00\x00\x00", CanBus.main),
+    (0x3C6, b"\x00\x00\x00\x00\x00\x0a\x0a\x0a", CanBus.main),
+  ]
 
 
 # *** Subaru Pre-global ***

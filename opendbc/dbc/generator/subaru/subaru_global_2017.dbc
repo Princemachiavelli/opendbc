@@ -52,6 +52,10 @@ BO_ 576 CruiseControl: 8 XXX
  SG_ Cruise_Activated : 41|1@1+ (1,0) [0|1] "" XXX
  SG_ Signal2 : 42|22@1+ (1,0) [0|4194303] "" XXX
 
+BO_ 1935 ES_UDS_Response: 8 XXX
+ SG_ UDS_Header : 0|32@1+ (1,0) [0|4294967295] "" XXX
+ SG_ Data0 : 32|8@1+ (1,0) [0|255] "" XXX
+
 CM_ SG_ 545 Cruise_Throttle "RPM-like output signal";
 CM_ SG_ 545 Cruise_EPB "1 = Electric Parking Brake set";
 CM_ SG_ 545 Distance_Swap "Switch from Close to Far distance";
