@@ -135,6 +135,7 @@ class CarState(CarStateBase):
 
     if not (self.CP.flags & SubaruFlags.HYBRID):
       self.es_distance_msg = copy.copy(cp_es_distance.vl["ES_Distance"])
+      self.throttle_msg = copy.copy(cp.vl["Throttle"])
 
     self.es_dashstatus_msg = copy.copy(cp_cam.vl["ES_DashStatus"])
     self.es_lkas_alert_msg = None

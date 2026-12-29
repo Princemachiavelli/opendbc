@@ -228,5 +228,115 @@ class TestSubaruGen2AngleAlertStockLongitudinalSafety(TestSubaruGen2AngleSafety)
     self.assertFalse(self._tx(msg))
 
 
+class TestSubaruGen2AngleAlertSngSafety(TestSubaruGen2AngleAlertStockLongitudinalSafety):
+  SAFETY_PARAM = SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.LKAS_ANGLE | SubaruSafetyFlags.ASCENT_LKAS_ALERT | SubaruSafetyFlags.SNG
+  RELAY_MALFUNCTION_ADDRS = {SUBARU_MAIN_BUS: (SubaruMsg.ES_LKAS_ANGLE, SubaruMsg.ES_DashStatus, SubaruMsg.ES_LKAS_State,
+                                               SubaruMsg.ES_Infotainment, SubaruMsg.ES_LKAS_Alert),
+                             SUBARU_CAM_BUS: (SubaruMsg.Dashlights, SubaruMsg.Throttle)}
+  TX_MSGS = ([[addr, SUBARU_MAIN_BUS] for addr in RELAY_MALFUNCTION_ADDRS[SUBARU_MAIN_BUS]] +
+             [[SubaruMsg.Dashlights, SUBARU_CAM_BUS], [SubaruMsg.Throttle, SUBARU_CAM_BUS]])
+
+  def _es_distance_msg(self, close_dist_raw):
+    return self.packer.make_can_msg_safety("ES_Distance", SUBARU_ALT_BUS, {"Close_Distance": close_dist_raw * 0.019607})
+
+  def _sng_throttle_msg(self, pedal, counter=1, signal1=0, rpm=700, cruise=40, combo=40, off_accel=0, signal3=7):
+    return self.packer.make_can_msg_safety("Throttle", SUBARU_CAM_BUS, {
+      "COUNTER": counter, "Signal1": signal1, "Engine_RPM": rpm, "Throttle_Pedal": pedal,
+      "Throttle_Cruise": cruise, "Throttle_Combo": combo, "Off_Accel": off_accel, "Signal3": signal3,
+    })
+
+  def _bus0_throttle_msg(self, pedal=0, counter=0, signal1=0, rpm=700, cruise=0, combo=0, off_accel=12, signal3=7):
+    return self.packer.make_can_msg_safety("Throttle", SUBARU_MAIN_BUS, {
+      "COUNTER": counter, "Signal1": signal1, "Engine_RPM": rpm, "Throttle_Pedal": pedal,
+      "Throttle_Cruise": cruise, "Throttle_Combo": combo, "Off_Accel": off_accel, "Signal3": signal3,
+    })
+
+  def test_sng_throttle_tx_and_fwd_lease(self):
+    # Normally bus 0 -> 2 Throttle forwards transparently
+    self.assertEqual(SUBARU_CAM_BUS, self.safety.safety_fwd_hook(SUBARU_MAIN_BUS, SubaruMsg.Throttle))
+    self.assertEqual(SUBARU_CAM_BUS, self.safety.safety_fwd_hook(SUBARU_MAIN_BUS, SubaruMsg.Steering_Torque))
+    self.assertEqual(SUBARU_MAIN_BUS, self.safety.safety_fwd_hook(SUBARU_CAM_BUS, SubaruMsg.Throttle))
+
+    # Denied before controls_allowed / bus-0 throttle / lead departure
+    self.assertFalse(self._tx(self._sng_throttle_msg(15)))
+
+    self.safety.set_controls_allowed(True)
+    self._rx(self._speed_msg(0))
+    self._rx(self._user_brake_msg(0))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15)))  # no bus-0 throttle yet
+    self._rx(self._bus0_throttle_msg(pedal=0, counter=0, rpm=700))
+
+    # Not yet departing (too small / flat / out of range)
+    self._rx(self._es_distance_msg(20))
+    self._rx(self._es_distance_msg(150))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15)))
+
+    self._rx(self._es_distance_msg(100))
+    self._rx(self._es_distance_msg(100))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15)))
+    self._rx(self._es_distance_msg(250))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15)))
+    self._rx(self._es_distance_msg(100))
+    self._rx(self._es_distance_msg(120))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15)))
+    self._rx(self._es_distance_msg(100))
+    self._rx(self._es_distance_msg(160))
+
+    # Pedal out of [5, 15], bad checksum, or invalid fields -> denied
+    self.assertFalse(self._tx(self._sng_throttle_msg(4)))
+    self.assertFalse(self._tx(self._sng_throttle_msg(16)))
+    bad_csum = self._sng_throttle_msg(15)
+    bad_csum.data[0] ^= 0xFF
+    self.assertFalse(self._tx(bad_csum))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15, signal1=1)))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15, rpm=850)))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15, rpm=550)))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15, cruise=41)))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15, combo=41)))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15, off_accel=12)))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15, signal3=6)))
+    bad_neutral = self._sng_throttle_msg(15)
+    bad_neutral.data[3] ^= 0x80
+    bad_neutral.data[0] = (bad_neutral.data[0] + 0x80) & 0xFF
+    self.assertFalse(self._tx(bad_neutral))
+
+    # Valid SNG pulse (including small idle RPM drift) allowed and activates <25ms bus 0->2 forwarding block
+    self.safety.set_timer(100_000)
+    self.assertTrue(self._tx(self._sng_throttle_msg(15, rpm=715)))
+    self.assertEqual(-1, self.safety.safety_fwd_hook(SUBARU_MAIN_BUS, SubaruMsg.Throttle))
+
+    # Pressing brake or gas immediately restores transparent forwarding and blocks TX
+    self._rx(self._user_brake_msg(1))
+    self.safety.set_controls_allowed(True)
+    self.assertEqual(SUBARU_CAM_BUS, self.safety.safety_fwd_hook(SUBARU_MAIN_BUS, SubaruMsg.Throttle))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15)))
+    self._rx(self._user_brake_msg(0))
+
+    self._rx(self._bus0_throttle_msg(pedal=20, counter=2, rpm=700))
+    self.safety.set_controls_allowed(True)
+    self.assertEqual(SUBARU_CAM_BUS, self.safety.safety_fwd_hook(SUBARU_MAIN_BUS, SubaruMsg.Throttle))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15)))
+    self._rx(self._bus0_throttle_msg(pedal=0, counter=3, rpm=700))
+
+    # Lease expiry after 25ms restores transparent forwarding
+    self.safety.set_timer(130_000)
+    self.assertEqual(SUBARU_CAM_BUS, self.safety.safety_fwd_hook(SUBARU_MAIN_BUS, SubaruMsg.Throttle))
+
+    # Vehicle moving blocks TX immediately and resets lead-departing latch
+    self._rx(self._speed_msg(5))
+    self.safety.set_controls_allowed(True)
+    self.assertFalse(self._tx(self._sng_throttle_msg(15)))
+    self._rx(self._es_distance_msg(170))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15)))
+    self._rx(self._speed_msg(0))
+    self.safety.set_controls_allowed(False)
+    self._rx(self._es_distance_msg(170))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15)))
+
+  def test_sng_requires_ascent_alert(self):
+    self.safety.set_safety_hooks(self.SAFETY_MODEL, SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.LKAS_ANGLE | SubaruSafetyFlags.SNG)
+    self.assertFalse(self._tx(self._sng_throttle_msg(15)))
+
+
 if __name__ == "__main__":
   unittest.main()

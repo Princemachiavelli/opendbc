@@ -65,6 +65,7 @@ class SubaruSafetyFlags(IntFlag):
   PREGLOBAL_REVERSED_DRIVER_TORQUE = 4
   LKAS_ANGLE = 8
   ASCENT_LKAS_ALERT = 16
+  SNG = 32
 
 
 class SubaruFlags(IntFlag):
@@ -73,6 +74,7 @@ class SubaruFlags(IntFlag):
   DISABLE_EYESIGHT = 2
   HAS_BSM = 128  # blind spot monitoring
   ASCENT_LKAS_ALERT = 256  # camera sends 0x3C4 hands-on alert
+  SNG = 512  # Gen2 stop-and-go auto-resume via bus-2 Throttle pulse
 
   # Static flags
   GLOBAL_GEN2 = 4

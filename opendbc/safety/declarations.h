@@ -341,6 +341,11 @@ typedef struct {
   bool volkswagen_resume_button_prev;
   bool volkswagen_brake_pedal_switch;
   bool volkswagen_brake_pressure_detected;
+  uint8_t subaru_sng_last_throttle[6];
+  bool subaru_sng_throttle_valid;
+  bool subaru_sng_lead_departing;
+  uint8_t subaru_sng_prev_close_dist;
+  uint32_t subaru_sng_tx_ts;
 } SafetyState;
 
 typedef struct {
@@ -379,6 +384,7 @@ typedef struct {
   bool subaru_gen2;
   bool subaru_lkas_angle;
   bool subaru_ascent_lkas_alert;
+  bool subaru_sng;
   bool subaru_pg_reversed_driver_torque;
 
   bool tesla_longitudinal;

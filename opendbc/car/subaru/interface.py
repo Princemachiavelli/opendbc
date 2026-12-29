@@ -107,6 +107,10 @@ class CarInterface(CarInterfaceBase):
 
     if ret.openpilotLongitudinalControl:
       ret.safetyConfigs[0].safetyParam |= SubaruSafetyFlags.LONG.value
+    elif candidate == CAR.SUBARU_ASCENT_2023 and (ret.flags & SubaruFlags.ASCENT_LKAS_ALERT):
+      ret.flags |= SubaruFlags.SNG.value
+      ret.safetyConfigs[0].safetyParam |= SubaruSafetyFlags.SNG.value
+      ret.autoResumeSng = True
 
     return ret
 

@@ -311,6 +311,23 @@ def create_es_static_1(packer):
   return packer.make_can_msg("ES_STATIC_1", CanBus.main, values)
 
 
+def create_sng_throttle(packer, throttle_msg, throttle_pedal=15):
+  values = {s: throttle_msg[s] for s in [
+    "Signal1",
+    "Engine_RPM",
+    "Neutral",
+    "Signal3",
+  ]}
+  values["COUNTER"] = (int(throttle_msg["COUNTER"]) + 1) % 0x10
+  values["Throttle_Pedal"] = throttle_pedal
+  # Match empirical Ascent 2023 gentle gas tap (0x40: ped=5..15, Cruise=0x28, Combo=0x28, Off_Accel=0)
+  # so EyeSight sees an active accelerator press rather than Off_Accel=0xC (foot off pedal).
+  values["Throttle_Cruise"] = 40
+  values["Throttle_Combo"] = 40
+  values["Off_Accel"] = 0
+  return packer.make_can_msg("Throttle", CanBus.camera, values)
+
+
 def create_es_static_2(packer):
   values = {
     "SET_3": 3,

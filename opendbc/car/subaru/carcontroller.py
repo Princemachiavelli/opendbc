@@ -1,6 +1,6 @@
 import numpy as np
 from opendbc.can import CANPacker
-from opendbc.car import Bus, DT_CTRL, make_tester_present_msg, rate_limit
+from opendbc.car import Bus, DT_CTRL, make_tester_present_msg, rate_limit, structs
 from opendbc.car.common.filter_simple import FirstOrderFilter
 from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_steer_angle_limits_vm, common_fault_avoidance, get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.interfaces import CarControllerBase
@@ -30,6 +30,9 @@ class CarController(CarControllerBase):
     self.apply_angle_last = 0
     self.lat_ready = False
     self.lat_active_last = False
+    self.sng_burst = 0
+    self.sng_cooldown = 0
+    self.sng_prev_close_dist = 0.0
 
     self.cruise_button_prev = 0
     self.steer_rate_counter = 0
@@ -200,6 +203,27 @@ class CarController(CarControllerBase):
           if not (self.CP.flags & (SubaruFlags.HYBRID | SubaruFlags.LKAS_ANGLE)):
             bus = CanBus.alt if self.CP.flags & SubaruFlags.GLOBAL_GEN2 else CanBus.main
             can_sends.append(subarucan.create_es_distance(self.packer, CS.es_distance_msg["COUNTER"] + 1, CS.es_distance_msg, bus, pcm_cancel_cmd))
+
+        # Gen2 SNG auto-resume: brief bus-2 Throttle pulse to EyeSight when lead departs from HOLD
+        if self.CP.flags & SubaruFlags.SNG:
+          if self.sng_cooldown > 0:
+            self.sng_cooldown -= 1
+          sng_armed = (CC.enabled and CS.out.standstill and not CS.out.gasPressed and not CS.out.brakePressed and
+                       CS.out.gearShifter == structs.CarState.GearShifter.drive and
+                       CS.es_dashstatus_msg.get("Cruise_State") == 3)
+          close_dist = float(CS.es_distance_msg.get("Close_Distance", 0.0))
+          if not sng_armed:
+            self.sng_burst = 0
+            self.sng_prev_close_dist = 0.0
+          else:
+            if (self.sng_burst == 0 and self.sng_cooldown == 0 and
+                0.5 < self.sng_prev_close_dist < close_dist - 0.04 and 2.5 < close_dist < 4.7):
+              self.sng_burst = 15
+              self.sng_cooldown = 300
+            self.sng_prev_close_dist = close_dist
+            if self.sng_burst > 0:
+              can_sends.append(subarucan.create_sng_throttle(self.packer, CS.throttle_msg, 15))
+              self.sng_burst -= 1
 
       if self.CP.flags & SubaruFlags.DISABLE_EYESIGHT:
         # Tester present (keeps eyesight disabled)

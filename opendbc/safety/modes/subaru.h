@@ -41,6 +41,10 @@
 #define SUBARU_ALT_BUS  1U
 #define SUBARU_CAM_BUS  2U
 
+#define SUBARU_SNG_TX_LEASE_US 25000U
+#define SUBARU_SNG_MIN_PEDAL   5U
+#define SUBARU_SNG_MAX_PEDAL   15U
+
 #define SUBARU_BASE_TX_MSGS(alt_bus, lkas_msg) \
   {(lkas_msg),                   SUBARU_MAIN_BUS, 8, .check_relay = true},  \
   {MSG_SUBARU_ES_DashStatus,     SUBARU_MAIN_BUS, 8, .check_relay = true},  \
@@ -120,6 +124,29 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
 
   if (msg_matches(msg, MSG_SUBARU_Throttle, SUBARU_MAIN_BUS)) {
     safety.gas_pressed = msg->data[4] != 0U;
+    if (safety_setup.subaru_sng) {
+      safety.subaru_sng_last_throttle[0] = (uint8_t)(msg->data[1] & 0xF0U);
+      safety.subaru_sng_last_throttle[1] = msg->data[2];
+      safety.subaru_sng_last_throttle[2] = (uint8_t)(msg->data[3] & 0x9FU);
+      safety.subaru_sng_last_throttle[3] = msg->data[5];
+      safety.subaru_sng_last_throttle[4] = msg->data[6];
+      safety.subaru_sng_last_throttle[5] = msg->data[7];
+      safety.subaru_sng_throttle_valid = true;
+    }
+  }
+
+  if (safety_setup.subaru_sng && msg_matches(msg, MSG_SUBARU_ES_Distance, alt_main_bus)) {
+    uint8_t close_dist = msg->data[5];
+    if (safety.vehicle_moving || !safety.controls_allowed) {
+      safety.subaru_sng_lead_departing = false;
+      safety.subaru_sng_prev_close_dist = 0U;
+    } else {
+      if ((safety.subaru_sng_prev_close_dist > 25U) && (close_dist > safety.subaru_sng_prev_close_dist) &&
+          (close_dist > 125U) && (close_dist < 245U)) {
+        safety.subaru_sng_lead_departing = true;
+      }
+      safety.subaru_sng_prev_close_dist = close_dist;
+    }
   }
 }
 
@@ -176,6 +203,31 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
     violation |= (subaru_get_checksum(msg) != subaru_compute_checksum(msg));
   }
 
+  // Gen2 SNG bus-2 Throttle pulse check: standstill + lead departing + bounded pedal/tap fields
+  if (msg->addr == MSG_SUBARU_Throttle) {
+    bool sng_ok = safety.controls_allowed && !safety.vehicle_moving &&
+                  !safety.brake_pressed && !safety.gas_pressed &&
+                  safety.subaru_sng_throttle_valid && safety.subaru_sng_lead_departing;
+    bool csum_ok = (subaru_get_checksum(msg) == subaru_compute_checksum(msg));
+    bool pedal_ok = (msg->data[4] >= SUBARU_SNG_MIN_PEDAL) && (msg->data[4] <= SUBARU_SNG_MAX_PEDAL);
+    uint32_t tx_rpm = GET_BYTES_LE(msg, 2, 2) & 0x1FFFU;
+    uint32_t rx_rpm = (uint32_t)safety.subaru_sng_last_throttle[1] |
+                      (((uint32_t)safety.subaru_sng_last_throttle[2] & 0x1FU) << 8U);
+    bool rpm_ok = ((tx_rpm + 100U) >= rx_rpm) && (tx_rpm <= (rx_rpm + 100U));
+    bool bytes_ok = ((msg->data[1] & 0xF0U) == safety.subaru_sng_last_throttle[0]) &&
+                    rpm_ok &&
+                    ((msg->data[3] & 0x80U) == (safety.subaru_sng_last_throttle[2] & 0x80U)) &&
+                    (msg->data[5] <= 40U) &&
+                    (msg->data[6] <= 40U) &&
+                    ((msg->data[7] & 0xF0U) == 0U) &&
+                    ((msg->data[7] & 0x0FU) == (safety.subaru_sng_last_throttle[5] & 0x0FU));
+    if (sng_ok && csum_ok && pedal_ok && bytes_ok) {
+      safety.subaru_sng_tx_ts = safety_ts;
+    } else {
+      violation = true;
+    }
+  }
+
   // check es_distance cruise_throttle limits
   if (msg->addr == MSG_SUBARU_ES_Distance) {
     uint32_t cruise_throttle = GET_BYTES_LE(msg, 2, 2) & 0x1FFFU;
@@ -227,8 +279,10 @@ static safety_config subaru_init(uint16_t param) {
 #ifdef ALLOW_DEBUG
   const uint16_t SUBARU_PARAM_LKAS_ANGLE = 8;
   const uint16_t SUBARU_PARAM_ASCENT_LKAS_ALERT = 16;
+  const uint16_t SUBARU_PARAM_SNG = 32;
   safety_setup.subaru_lkas_angle = GET_FLAG(param, SUBARU_PARAM_LKAS_ANGLE);
   safety_setup.subaru_ascent_lkas_alert = GET_FLAG(param, SUBARU_PARAM_ASCENT_LKAS_ALERT) && safety_setup.subaru_lkas_angle && safety_setup.subaru_gen2;
+  safety_setup.subaru_sng = GET_FLAG(param, SUBARU_PARAM_SNG) && safety_setup.subaru_ascent_lkas_alert;
   if (safety_setup.subaru_lkas_angle) {
     static const CanMsg SUBARU_LKAS_ANGLE_TX_MSGS[] = {
       SUBARU_BASE_TX_MSGS(SUBARU_MAIN_BUS, MSG_SUBARU_ES_LKAS_ANGLE)
@@ -239,13 +293,25 @@ static safety_config subaru_init(uint16_t param) {
       {MSG_SUBARU_Dashlights, SUBARU_CAM_BUS, 8, .check_relay = true},  // an open seatbelt cancels cruise
       {MSG_SUBARU_ES_LKAS_Alert, SUBARU_MAIN_BUS, 8, .check_relay = true},
     };
+    static const CanMsg SUBARU_LKAS_ANGLE_GEN2_ALERT_SNG_TX_MSGS[] = {
+      SUBARU_BASE_TX_MSGS(SUBARU_MAIN_BUS, MSG_SUBARU_ES_LKAS_ANGLE)
+      {MSG_SUBARU_Dashlights, SUBARU_CAM_BUS, 8, .check_relay = true},  // an open seatbelt cancels cruise
+      {MSG_SUBARU_ES_LKAS_Alert, SUBARU_MAIN_BUS, 8, .check_relay = true},
+      {MSG_SUBARU_Throttle, SUBARU_CAM_BUS, 8, .check_relay = true, .disable_static_blocking = true},
+    };
     static const RxCheck subaru_lkas_angle_rx_checks[] = {
       SUBARU_LKAS_ANGLE_RX_CHECKS(SUBARU_MAIN_BUS, SUBARU_CAM_BUS)
     };
     static const RxCheck subaru_lkas_angle_gen2_rx_checks[] = {
       SUBARU_LKAS_ANGLE_RX_CHECKS(SUBARU_ALT_BUS, SUBARU_ALT_BUS)
     };
-    if (safety_setup.subaru_ascent_lkas_alert) {
+    static const RxCheck subaru_lkas_angle_gen2_sng_rx_checks[] = {
+      SUBARU_LKAS_ANGLE_RX_CHECKS(SUBARU_ALT_BUS, SUBARU_ALT_BUS)
+      {.msg = {{MSG_SUBARU_ES_Distance, SUBARU_ALT_BUS, 8, 20U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+    };
+    if (safety_setup.subaru_sng) {
+      ret = BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_sng_rx_checks, SUBARU_LKAS_ANGLE_GEN2_ALERT_SNG_TX_MSGS);
+    } else if (safety_setup.subaru_ascent_lkas_alert) {
       ret = BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_rx_checks, SUBARU_LKAS_ANGLE_GEN2_ALERT_TX_MSGS);
     } else {
       ret = safety_setup.subaru_gen2 ? BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_rx_checks, SUBARU_LKAS_ANGLE_TX_MSGS) :
@@ -256,10 +322,22 @@ static safety_config subaru_init(uint16_t param) {
   return ret;
 }
 
+static bool subaru_fwd_hook(int bus_num, int addr) {
+  bool block_msg = false;
+  if (safety_setup.subaru_sng && (bus_num == (int)SUBARU_MAIN_BUS) && (addr == (int)MSG_SUBARU_Throttle)) {
+    uint32_t elapsed = safety_get_ts_elapsed(safety_ts, safety.subaru_sng_tx_ts);
+    if ((safety.subaru_sng_tx_ts != 0U) && (elapsed < SUBARU_SNG_TX_LEASE_US) && !safety.gas_pressed && !safety.brake_pressed) {
+      block_msg = true;
+    }
+  }
+  return block_msg;
+}
+
 static const safety_hooks subaru_hooks = {
   .init = subaru_init,
   .rx = subaru_rx_hook,
   .tx = subaru_tx_hook,
+  .fwd = subaru_fwd_hook,
   .get_counter = subaru_get_counter,
   .get_checksum = subaru_get_checksum,
   .compute_checksum = subaru_compute_checksum,
