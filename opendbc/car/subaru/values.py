@@ -230,6 +230,7 @@ class CAR(Platforms):
 
 NON_ESSENTIAL_ECUS = {
   Ecu.eps: [c for c in CAR if c.config.flags & SubaruFlags.GLOBAL_GEN2],
+  Ecu.engine: [CAR.SUBARU_ASCENT_2023],
 }
 
 
@@ -409,6 +410,14 @@ FW_QUERY_CONFIG = FwQueryConfig(
       [StdQueries.TESTER_PRESENT_REQUEST, SUBARU_VERSION_REQUEST],
       [StdQueries.TESTER_PRESENT_RESPONSE, SUBARU_VERSION_RESPONSE],
       whitelist_ecus=[Ecu.abs, Ecu.eps, Ecu.fwdCamera, Ecu.engine, Ecu.transmission],
+      bus=1,
+      obd_multiplexing=False,
+    ),
+    # Fallback direct Bus-1 query without TesterPresent for Gen2 ECUs (0x7a2 engine can drop 02 3e 00 right after OBD-mux toggle)
+    Request(
+      [SUBARU_VERSION_REQUEST],
+      [SUBARU_VERSION_RESPONSE],
+      whitelist_ecus=[Ecu.abs, Ecu.engine, Ecu.transmission],
       bus=1,
       obd_multiplexing=False,
     ),
