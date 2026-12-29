@@ -12,14 +12,15 @@ from opendbc.car.vehicle_model import VehicleModel
 # involves the total steering angle change rather than rate, but these limits work well for now
 MAX_STEER_RATE = 25  # deg/s
 MAX_STEER_RATE_FRAMES = 7  # tx control frames needed before torque can be cut
+# Ascent 2023 EPS hard-clamps LKAS steering travel at +/-200.00 deg; upstream ANGLE_LIMITS.STEER_ANGLE_MAX (190 deg)
+# keeps active steering strictly below the EPS clamp with a 5 deg driver-override release margin.
+MAX_ACTIVE_ANGLE_DEG = float(CarControllerParams.ANGLE_LIMITS.STEER_ANGLE_MAX)
 
 
 def get_safety_CP():
-  # match safety: manufacturer steer ratio of the Crosstrek 2024-25 (13.0), the lowest of the angle LKAS cars
+  # match safety: Ascent 2023 geometry (wheelbase 2.89 m, empirical steer_ratio 16.5)
   from opendbc.car.subaru.interface import CarInterface
-  CP = CarInterface.get_non_essential_params(CAR.SUBARU_CROSSTREK_2025)
-  CP.steerRatio = 13.0
-  return CP
+  return CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023)
 
 
 class CarController(CarControllerBase):
@@ -38,6 +39,47 @@ class CarController(CarControllerBase):
     self.VM = VehicleModel(get_safety_CP())
     self.angle_filter = FirstOrderFilter(0.0, 0.3, DT_CTRL * self.p.STEER_STEP)
 
+  def update_angle_steering(self, CC, CS):
+    if (self.frame % self.p.STEER_STEP) != 0:
+      return []
+
+    actuators = CC.actuators
+    # the EPS faults if the driver turns past the max angle while we steer, 5 deg margin to not toggle at the limit
+    lat_active = CC.latActive and self.lat_ready and abs(CS.out.steeringAngleDeg) < self.p.ANGLE_LIMITS.STEER_ANGLE_MAX + 5
+    self.lat_active_last = lat_active
+
+    # smooth the desired angle at low speed to prevent steering wheel oscillation
+    self.angle_filter.x = self.apply_angle_last
+    if self.CP.carFingerprint == CAR.SUBARU_ASCENT_2023:
+      # Keep moderate low-speed smoothing while cutting stock 0.30s lag ~2-3x during tight turns.
+      base_rc = float(np.interp(CS.out.vEgo, [5.0, 10.0, 20.0], [0.16, 0.08, 0.0]))
+      turn_demand = max(
+        abs(actuators.steeringAngleDeg),
+        abs(actuators.steeringAngleDeg - CS.out.steeringAngleDeg) * 2.5,
+      )
+      turn_scale = float(np.interp(turn_demand, [15.0, 40.0], [1.0, 0.65]))
+      self.angle_filter.update_alpha(base_rc * turn_scale)
+    else:
+      self.angle_filter.update_alpha(np.interp(CS.out.vEgo, [5, 10, 20], [0.3, 0.1, 0.0]))
+    self.angle_filter.update(actuators.steeringAngleDeg)
+
+    apply_angle = apply_steer_angle_limits_vm(self.angle_filter.x, self.apply_angle_last, CS.out.vEgoRaw,
+                                              CS.out.steeringAngleDeg, lat_active, self.p, self.VM)
+
+    # the max angle gets smaller with speed, keep that change within the jerk limit too
+    if lat_active:
+      max_angle_delta = get_max_angle_delta_vm(max(CS.out.vEgoRaw, 1), self.VM, self.p)
+      apply_angle = rate_limit(apply_angle, self.apply_angle_last, -max_angle_delta, max_angle_delta)
+
+    can_sends = [subarucan.create_steering_control_angle(self.packer, apply_angle, lat_active)]
+    self.apply_angle_last = apply_angle
+
+    # only start steering when the wheel is within the limits
+    max_angle = get_max_angle_vm(max(CS.out.vEgoRaw - 1, 1), self.VM, self.p)  # same speed tolerance as panda
+    within_max = lat_active or abs(CS.out.steeringAngleDeg) < self.p.ANGLE_LIMITS.STEER_ANGLE_MAX
+    self.lat_ready = CC.latActive and within_max and abs(apply_angle) < max_angle
+    return can_sends
+
   def update(self, CC, CS, now_nanos):
     actuators = CC.actuators
     hud_control = CC.hudControl
@@ -46,31 +88,8 @@ class CarController(CarControllerBase):
     can_sends = []
 
     # *** steering ***
-    if (self.frame % self.p.STEER_STEP) == 0 and self.CP.flags & SubaruFlags.LKAS_ANGLE:
-      # the EPS faults if the driver turns past the max angle while we steer, 5 deg margin to not toggle at the limit
-      lat_active = CC.latActive and self.lat_ready and abs(CS.out.steeringAngleDeg) < self.p.ANGLE_LIMITS.STEER_ANGLE_MAX + 5
-      self.lat_active_last = lat_active
-
-      # smooth the desired angle at low speed to prevent steering wheel oscillation
-      self.angle_filter.x = self.apply_angle_last
-      self.angle_filter.update_alpha(np.interp(CS.out.vEgo, [5, 10, 20], [0.3, 0.1, 0.0]))
-      self.angle_filter.update(actuators.steeringAngleDeg)
-
-      apply_angle = apply_steer_angle_limits_vm(self.angle_filter.x, self.apply_angle_last, CS.out.vEgoRaw,
-                                                CS.out.steeringAngleDeg, lat_active, self.p, self.VM)
-
-      # the max angle gets smaller with speed, keep that change within the jerk limit too
-      if lat_active:
-        max_angle_delta = get_max_angle_delta_vm(max(CS.out.vEgoRaw, 1), self.VM, self.p)
-        apply_angle = rate_limit(apply_angle, self.apply_angle_last, -max_angle_delta, max_angle_delta)
-
-      can_sends.append(subarucan.create_steering_control_angle(self.packer, apply_angle, lat_active))
-      self.apply_angle_last = apply_angle
-
-      # only start steering when the wheel is within the limits
-      max_angle = get_max_angle_vm(max(CS.out.vEgoRaw - 1, 1), self.VM, self.p)  # same speed tolerance as panda
-      within_max = lat_active or abs(CS.out.steeringAngleDeg) < self.p.ANGLE_LIMITS.STEER_ANGLE_MAX
-      self.lat_ready = CC.latActive and within_max and abs(apply_angle) < max_angle
+    if self.CP.flags & SubaruFlags.LKAS_ANGLE:
+      can_sends.extend(self.update_angle_steering(CC, CS))
 
     elif (self.frame % self.p.STEER_STEP) == 0:
       apply_torque = int(round(actuators.torque * self.p.STEER_MAX))

@@ -195,3 +195,58 @@ class TestSubaruAscentLkasAlert(unittest.TestCase):
     real_alert = dict(base, LKAS_Alert=13, LKAS_Alert_Msg=0, LKAS_HUD_Lights=16)
     out = self._decode(create_es_lkas_alert(packer, real_alert, True, VisualAlert.none))
     assert out["LKAS_Alert"] == 13 and out["LKAS_HUD_Lights"] == 16
+
+
+class TestSubaruAscentAngleCap(unittest.TestCase):
+  def _make_cc(self):
+    from opendbc.car.subaru.carcontroller import CarController
+    from opendbc.car.subaru.carstate import CarState
+    CP = CarInterface.get_non_essential_params(CAR.SUBARU_ASCENT_2023)
+    return CarController(DBC[CAR.SUBARU_ASCENT_2023], CP), CarState(CP)
+
+  def _step(self, cc, cs, lat_active, desired_deg, actual_deg, v_ego=4.0, pressed=False):
+    CC = structs.CarControl.new_message(latActive=lat_active)
+    CC.actuators.steeringAngleDeg = desired_deg
+    cs.out = structs.CarState.new_message(
+      vEgo=v_ego, vEgoRaw=v_ego, steeringAngleDeg=actual_deg, steeringPressed=pressed,
+    )
+    cc.frame = 0  # hit STEER_STEP
+    sends = cc.update_angle_steering(CC, cs)
+    assert len(sends) == 1
+    parser = CANParser(DBC[CAR.SUBARU_ASCENT_2023][Bus.pt], [("ES_LKAS_ANGLE", 0)], 0)
+    parser.update([(0, [(sends[0][0], sends[0][1], 0)])])
+    vl = parser.vl["ES_LKAS_ANGLE"]
+    return float(vl["LKAS_Output"]), bool(vl["LKAS_Request"])
+
+  def test_active_command_capped_at_190_deg_and_releases_past_195(self):
+    cc, cs = self._make_cc()
+    # One inactive warmup frame arms lat_ready, then ramp smoothly from 0 toward -260 deg
+    _, req0 = self._step(cc, cs, True, 0.0, 0.0, v_ego=3.0)
+    assert req0 is False
+    last_ang = 0.0
+    for _ in range(120):
+      last_ang, req = self._step(cc, cs, True, -260.0, 0.0, v_ego=3.0)
+      assert req is True
+      assert abs(last_ang) <= 190.0 + 0.02
+    assert last_ang <= -189.9
+
+    # Driver cranking wheel past STEER_ANGLE_MAX + 5 (195 deg) releases lat_active cleanly
+    ang, req = self._step(cc, cs, True, -240.0, -215.0, v_ego=5.0, pressed=True)
+    assert req is False
+    assert abs(ang - (-190.0)) < 0.05
+
+  def test_refuses_new_activation_past_190_deg(self):
+    cc, cs = self._make_cc()
+    ang, req = self._step(cc, cs, True, -220.0, -220.0, v_ego=3.0, pressed=False)
+    assert req is False
+    assert abs(ang - (-190.0)) < 0.05
+
+    # First frame back inside +/-190 deg arms lat_ready with req=False
+    ang, req = self._step(cc, cs, True, -185.0, -185.0, v_ego=3.0, pressed=False)
+    assert req is False
+    assert abs(ang - (-185.0)) < 0.05
+
+    # Next frame activates cleanly at -185 deg
+    ang, req = self._step(cc, cs, True, -185.0, -185.0, v_ego=3.0, pressed=False)
+    assert req is True
+    assert abs(ang - (-185.0)) < 1.0
