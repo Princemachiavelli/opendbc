@@ -35,6 +35,7 @@
 #define MSG_SUBARU_ES_LKAS_State         0x322U
 #define MSG_SUBARU_ES_Infotainment       0x323U
 #define MSG_SUBARU_Dashlights            0x390U
+#define MSG_SUBARU_ES_LKAS_Alert         0x3C4U
 
 #define SUBARU_MAIN_BUS 0U
 #define SUBARU_ALT_BUS  1U
@@ -91,11 +92,11 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
   }
 
   // enter controls on rising edge of ACC, exit controls on ACC off
-  if (msg->addr == MSG_SUBARU_ES_Status) {
+  if (safety_setup.subaru_lkas_angle && (msg->addr == MSG_SUBARU_ES_Status)) {
     bool cruise_engaged = GET_BIT(msg, 29U);
     pcm_cruise_check(cruise_engaged);
   }
-  if (msg_matches(msg, MSG_SUBARU_CruiseControl, alt_main_bus)) {
+  if (!safety_setup.subaru_lkas_angle && msg_matches(msg, MSG_SUBARU_CruiseControl, alt_main_bus)) {
     bool cruise_engaged = GET_BIT(msg, 41U);
     pcm_cruise_check(cruise_engaged);
   }
@@ -170,6 +171,10 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
     violation = steer_torque_cmd_checks(desired_torque, steer_req, limits);
   }
 
+  if (msg->addr == MSG_SUBARU_ES_LKAS_Alert) {
+    violation |= (subaru_get_checksum(msg) != subaru_compute_checksum(msg));
+  }
+
   // check es_distance cruise_throttle limits
   if (msg->addr == MSG_SUBARU_ES_Distance) {
     uint32_t cruise_throttle = GET_BYTES_LE(msg, 2, 2) & 0x1FFFU;
@@ -220,10 +225,18 @@ static safety_config subaru_init(uint16_t param) {
 
 #ifdef ALLOW_DEBUG
   const uint16_t SUBARU_PARAM_LKAS_ANGLE = 8;
-  if (GET_FLAG(param, SUBARU_PARAM_LKAS_ANGLE)) {
+  const uint16_t SUBARU_PARAM_ASCENT_LKAS_ALERT = 16;
+  safety_setup.subaru_lkas_angle = GET_FLAG(param, SUBARU_PARAM_LKAS_ANGLE);
+  safety_setup.subaru_ascent_lkas_alert = GET_FLAG(param, SUBARU_PARAM_ASCENT_LKAS_ALERT) && safety_setup.subaru_lkas_angle && safety_setup.subaru_gen2;
+  if (safety_setup.subaru_lkas_angle) {
     static const CanMsg SUBARU_LKAS_ANGLE_TX_MSGS[] = {
       SUBARU_BASE_TX_MSGS(SUBARU_MAIN_BUS, MSG_SUBARU_ES_LKAS_ANGLE)
       {MSG_SUBARU_Dashlights, SUBARU_CAM_BUS, 8, .check_relay = true},  // an open seatbelt cancels cruise
+    };
+    static const CanMsg SUBARU_LKAS_ANGLE_GEN2_ALERT_TX_MSGS[] = {
+      SUBARU_BASE_TX_MSGS(SUBARU_MAIN_BUS, MSG_SUBARU_ES_LKAS_ANGLE)
+      {MSG_SUBARU_Dashlights, SUBARU_CAM_BUS, 8, .check_relay = true},  // an open seatbelt cancels cruise
+      {MSG_SUBARU_ES_LKAS_Alert, SUBARU_MAIN_BUS, 8, .check_relay = true},
     };
     static const RxCheck subaru_lkas_angle_rx_checks[] = {
       SUBARU_LKAS_ANGLE_RX_CHECKS(SUBARU_MAIN_BUS, SUBARU_CAM_BUS)
@@ -231,8 +244,12 @@ static safety_config subaru_init(uint16_t param) {
     static const RxCheck subaru_lkas_angle_gen2_rx_checks[] = {
       SUBARU_LKAS_ANGLE_RX_CHECKS(SUBARU_ALT_BUS, SUBARU_ALT_BUS)
     };
-    ret = safety_setup.subaru_gen2 ? BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_rx_checks, SUBARU_LKAS_ANGLE_TX_MSGS) :
-                                     BUILD_SAFETY_CFG(subaru_lkas_angle_rx_checks, SUBARU_LKAS_ANGLE_TX_MSGS);
+    if (safety_setup.subaru_ascent_lkas_alert) {
+      ret = BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_rx_checks, SUBARU_LKAS_ANGLE_GEN2_ALERT_TX_MSGS);
+    } else {
+      ret = safety_setup.subaru_gen2 ? BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_rx_checks, SUBARU_LKAS_ANGLE_TX_MSGS) :
+                                       BUILD_SAFETY_CFG(subaru_lkas_angle_rx_checks, SUBARU_LKAS_ANGLE_TX_MSGS);
+    }
   }
 #endif
   return ret;
