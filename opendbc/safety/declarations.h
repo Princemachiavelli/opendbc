@@ -44,6 +44,8 @@
 #define SAFETY_MG 38U
 #endif
 
+#define ALT_EXP_ALWAYS_ON_LATERAL 4U
+
 #define GET_FLAG(value, mask) (((value) & (mask)) == (mask))
 
 // length of an RX check array; fails to compile if it has more checks than rx_status can track:
@@ -288,6 +290,7 @@ typedef struct {
   bool steering_disengage;
   bool steering_disengage_prev;
   bool cruise_engaged_prev;
+  bool cruise_main_prev;
   struct sample_t vehicle_speed;
   struct sample_t vehicle_speed_2;
   bool vehicle_moving;

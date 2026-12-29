@@ -150,7 +150,7 @@ class CarController(CarControllerBase):
     # *** alerts and pcm cancel ***
     if self.CP.flags & SubaruFlags.ASCENT_LKAS_ALERT and CS.es_lkas_alert_msg is not None:
       can_sends.append(subarucan.create_es_lkas_alert(
-        self.packer, CS.es_lkas_alert_msg, self.lat_active_last and CC.latActive, hud_control.visualAlert))
+        self.packer, CS.es_lkas_alert_msg, CC.enabled, hud_control.visualAlert))
 
     if self.CP.flags & SubaruFlags.PREGLOBAL:
       if self.frame % 5 == 0:
@@ -208,7 +208,8 @@ class CarController(CarControllerBase):
         if self.CP.flags & SubaruFlags.SNG:
           if self.sng_cooldown > 0:
             self.sng_cooldown -= 1
-          sng_armed = (CC.enabled and CS.out.standstill and not CS.out.gasPressed and not CS.out.brakePressed and
+          sng_armed = (CC.enabled and CS.out.cruiseState.enabled and CS.out.standstill and
+                       not CS.out.gasPressed and not CS.out.brakePressed and
                        CS.out.gearShifter == structs.CarState.GearShifter.drive and
                        CS.es_dashstatus_msg.get("Cruise_State") == 3)
           close_dist = float(CS.es_distance_msg.get("Close_Distance", 0.0))

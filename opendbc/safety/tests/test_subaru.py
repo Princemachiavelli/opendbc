@@ -8,6 +8,7 @@ from opendbc.car.subaru.carcontroller import get_safety_CP
 from opendbc.car.subaru.values import CarControllerParams, SubaruSafetyFlags
 from opendbc.car.structs import CarParams
 from opendbc.car.vehicle_model import VehicleModel
+from opendbc.safety import ALTERNATIVE_EXPERIENCE
 import opendbc.safety.tests.common as common
 from functools import partial
 
@@ -236,6 +237,11 @@ class TestSubaruGen2AngleAlertSngSafety(TestSubaruGen2AngleAlertStockLongitudina
   TX_MSGS = ([[addr, SUBARU_MAIN_BUS] for addr in RELAY_MALFUNCTION_ADDRS[SUBARU_MAIN_BUS]] +
              [[SubaruMsg.Dashlights, SUBARU_CAM_BUS], [SubaruMsg.Throttle, SUBARU_CAM_BUS]])
 
+  def _es_dashstatus_msg(self, cruise_on, cruise_fault=0):
+    return self.packer.make_can_msg_safety("ES_DashStatus", SUBARU_CAM_BUS, {
+      "Cruise_On": cruise_on, "Cruise_Fault": cruise_fault,
+    })
+
   def _es_distance_msg(self, close_dist_raw):
     return self.packer.make_can_msg_safety("ES_Distance", SUBARU_ALT_BUS, {"Close_Distance": close_dist_raw * 0.019607})
 
@@ -261,6 +267,7 @@ class TestSubaruGen2AngleAlertSngSafety(TestSubaruGen2AngleAlertStockLongitudina
     self.assertFalse(self._tx(self._sng_throttle_msg(15)))
 
     self.safety.set_controls_allowed(True)
+    self._rx(self._pcm_status_msg(1))
     self._rx(self._speed_msg(0))
     self._rx(self._user_brake_msg(0))
     self.assertFalse(self._tx(self._sng_throttle_msg(15)))  # no bus-0 throttle yet
@@ -336,6 +343,64 @@ class TestSubaruGen2AngleAlertSngSafety(TestSubaruGen2AngleAlertStockLongitudina
   def test_sng_requires_ascent_alert(self):
     self.safety.set_safety_hooks(self.SAFETY_MODEL, SubaruSafetyFlags.GEN2 | SubaruSafetyFlags.LKAS_ANGLE | SubaruSafetyFlags.SNG)
     self.assertFalse(self._tx(self._sng_throttle_msg(15)))
+
+  def test_mads_always_on_lateral(self):
+    self.safety.set_alternative_experience(ALTERNATIVE_EXPERIENCE.ALWAYS_ON_LATERAL)
+    self.assertFalse(self.safety.get_controls_allowed())
+
+    # Cruise_On rising edge enters controls; Cruise_Fault or Cruise_On=0 exits immediately
+    self._rx(self._es_dashstatus_msg(0))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._rx(self._es_dashstatus_msg(1, cruise_fault=1))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._rx(self._es_dashstatus_msg(1))
+    self.assertTrue(self.safety.get_controls_allowed())
+
+    # Brake (standstill + moving) and gas presses do not exit controls in MADS
+    self._rx(self._speed_msg(10))
+    self._rx(self._user_brake_msg(1))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self._rx(self._user_brake_msg(0))
+    self._rx(self._speed_msg(0))
+    self._rx(self._user_brake_msg(1))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self._rx(self._user_brake_msg(0))
+    self._rx(self._bus0_throttle_msg(pedal=25, counter=1, rpm=900))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self._rx(self._bus0_throttle_msg(pedal=0, counter=2, rpm=700))
+
+    # Stock ACC Cruise_Activated=0 keeps MADS controls_allowed, but blocks SNG throttle TX
+    self._rx(self._pcm_status_msg(0))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self._rx(self._es_distance_msg(100))
+    self._rx(self._es_distance_msg(160))
+    self.assertFalse(self._tx(self._sng_throttle_msg(15, rpm=700)))
+
+    # Once stock ACC Cruise_Activated=1, SNG throttle TX is allowed on lead departure
+    self._rx(self._pcm_status_msg(1))
+    self._rx(self._es_distance_msg(100))
+    self._rx(self._es_distance_msg(160))
+    self.safety.set_timer(200_000)
+    self.assertTrue(self._tx(self._sng_throttle_msg(15, rpm=700)))
+    self._rx(self._pcm_status_msg(0))
+    self.assertTrue(self.safety.get_controls_allowed())
+    self.assertFalse(self._tx(self._sng_throttle_msg(15, rpm=700)))
+
+    # Heartbeat timeout drops controls_allowed (e.g. parked), re-arms when openpilot heartbeat engages
+    self.safety.safety_heartbeat(False)
+    for _ in range(3):
+      self.safety.safety_heartbeat_check()
+    self.assertFalse(self.safety.get_controls_allowed())
+    self._rx(self._es_dashstatus_msg(1))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.safety.safety_heartbeat(True)
+    self._rx(self._es_dashstatus_msg(1))
+    self.assertTrue(self.safety.get_controls_allowed())
+
+    # Cruise_On=0 exits controls even when heartbeat_engaged is True
+    self._rx(self._es_dashstatus_msg(0))
+    self.assertFalse(self.safety.get_controls_allowed())
+    self.safety.safety_heartbeat(False)
 
 
 if __name__ == "__main__":

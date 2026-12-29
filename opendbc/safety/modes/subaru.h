@@ -82,6 +82,11 @@ static uint32_t subaru_compute_checksum(const CANPacket_t *msg) {
   return checksum;
 }
 
+static bool subaru_mads_enabled(void) {
+  return safety_setup.subaru_sng &&
+         (((unsigned int)safety_setup.alternative_experience & ALT_EXP_ALWAYS_ON_LATERAL) != 0U);
+}
+
 static void subaru_rx_hook(const CANPacket_t *msg) {
   const unsigned int alt_main_bus = safety_setup.subaru_gen2 ? SUBARU_ALT_BUS : SUBARU_MAIN_BUS;
 
@@ -96,9 +101,25 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
   }
 
   // enter controls on rising edge of ACC, exit controls on ACC off
+  // when MADS (always-on lateral) is active on SNG, Cruise_On from ES_DashStatus owns controls_allowed
   if (safety_setup.subaru_lkas_angle && (msg->addr == MSG_SUBARU_ES_Status)) {
     bool cruise_engaged = GET_BIT(msg, 29U);
-    pcm_cruise_check(cruise_engaged);
+    if (subaru_mads_enabled()) {
+      safety.cruise_engaged_prev = cruise_engaged;
+    } else {
+      pcm_cruise_check(cruise_engaged);
+    }
+  }
+  if (subaru_mads_enabled() && msg_matches(msg, MSG_SUBARU_ES_DashStatus, SUBARU_CAM_BUS)) {
+    bool cruise_main = GET_BIT(msg, 49U) && !GET_BIT(msg, 48U);
+    if (!cruise_main) {
+      exit_controls();
+    } else if (!safety.cruise_main_prev || safety.heartbeat_engaged) {
+      enter_controls();
+    } else {
+      // cruise main remains on without active openpilot heartbeat (e.g. parked)
+    }
+    safety.cruise_main_prev = cruise_main;
   }
   if (!safety_setup.subaru_lkas_angle && msg_matches(msg, MSG_SUBARU_CruiseControl, alt_main_bus)) {
     bool cruise_engaged = GET_BIT(msg, 41U);
@@ -137,7 +158,7 @@ static void subaru_rx_hook(const CANPacket_t *msg) {
 
   if (safety_setup.subaru_sng && msg_matches(msg, MSG_SUBARU_ES_Distance, alt_main_bus)) {
     uint8_t close_dist = msg->data[5];
-    if (safety.vehicle_moving || !safety.controls_allowed) {
+    if (safety.vehicle_moving || !safety.controls_allowed || !safety.cruise_engaged_prev) {
       safety.subaru_sng_lead_departing = false;
       safety.subaru_sng_prev_close_dist = 0U;
     } else {
@@ -205,7 +226,7 @@ static bool subaru_tx_hook(const CANPacket_t *msg) {
 
   // Gen2 SNG bus-2 Throttle pulse check: standstill + lead departing + bounded pedal/tap fields
   if (msg->addr == MSG_SUBARU_Throttle) {
-    bool sng_ok = safety.controls_allowed && !safety.vehicle_moving &&
+    bool sng_ok = safety.controls_allowed && safety.cruise_engaged_prev && !safety.vehicle_moving &&
                   !safety.brake_pressed && !safety.gas_pressed &&
                   safety.subaru_sng_throttle_valid && safety.subaru_sng_lead_departing;
     bool csum_ok = (subaru_get_checksum(msg) == subaru_compute_checksum(msg));
@@ -308,6 +329,7 @@ static safety_config subaru_init(uint16_t param) {
     static const RxCheck subaru_lkas_angle_gen2_sng_rx_checks[] = {
       SUBARU_LKAS_ANGLE_RX_CHECKS(SUBARU_ALT_BUS, SUBARU_ALT_BUS)
       {.msg = {{MSG_SUBARU_ES_Distance, SUBARU_ALT_BUS, 8, 20U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
+      {.msg = {{MSG_SUBARU_ES_DashStatus, SUBARU_CAM_BUS, 8, 10U, .max_counter = 15U, .ignore_quality_flag = true}, { 0 }, { 0 }}},
     };
     if (safety_setup.subaru_sng) {
       ret = BUILD_SAFETY_CFG(subaru_lkas_angle_gen2_sng_rx_checks, SUBARU_LKAS_ANGLE_GEN2_ALERT_SNG_TX_MSGS);
